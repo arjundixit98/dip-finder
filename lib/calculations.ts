@@ -1,7 +1,11 @@
 import {
   Period,
+  PERIODS,
   PERIOD_CALENDAR_DAYS,
+  SCORE_PERIODS,
+  SCORE_WEIGHTS,
   DrawdownResult,
+  DipMatrixRow,
   WatchlistEntry,
   StockPriceData,
   MarketStats,
@@ -72,4 +76,89 @@ export function calculateMarketStats(results: DrawdownResult[]): MarketStats {
   const nearHighCount = valid.filter((r) => r.drawdown >= -2).length;
 
   return { count: results.length, avgDrawdown, biggestDip, nearHighCount };
+}
+
+// Compute drawdown % for a single period from raw price data.
+// Returns undefined if data is insufficient.
+function drawdownForPeriod(
+  timestamps: number[],
+  closes: number[],
+  currentPrice: number,
+  period: Period,
+): number | undefined {
+  const lookbackSec = PERIOD_CALENDAR_DAYS[period] * 24 * 60 * 60;
+  const cutoff = Math.floor(Date.now() / 1000) - lookbackSec;
+
+  const periodCloses = timestamps
+    .map((t, i) => ({ t, c: closes[i] }))
+    .filter(({ t, c }) => t >= cutoff && c > 0)
+    .map(({ c }) => c);
+
+  const relevant = periodCloses.length > 0 ? periodCloses : closes.filter((c) => c > 0);
+  if (relevant.length === 0) return undefined;
+
+  const high = Math.max(...relevant, currentPrice);
+  return ((currentPrice - high) / high) * 100;
+}
+
+// Composite score: weighted sum of dips across scored periods.
+// Only negative drawdowns contribute (gains = 0 opportunity).
+export function calculateCompositeScore(drawdowns: Partial<Record<Period, number>>): number {
+  let score = 0;
+  for (const period of SCORE_PERIODS) {
+    const d = drawdowns[period];
+    if (d === undefined) continue;
+    const dip = Math.max(-d, 0); // convert negative drawdown to positive dip magnitude
+    score += SCORE_WEIGHTS[period] * dip;
+  }
+  return score;
+}
+
+// Build a DipMatrixRow for one stock — computes drawdown across all periods in one pass.
+export function calculateDipMatrixRow(
+  entry: WatchlistEntry,
+  priceData: StockPriceData,
+): DipMatrixRow {
+  const { id, ticker, displayName, market } = entry;
+
+  if (priceData.error) {
+    return {
+      id, ticker, displayName, market,
+      currentPrice: 0,
+      drawdowns: {},
+      compositeScore: 0,
+      dataError: priceData.error,
+      hasLimitedHistory: false,
+    };
+  }
+
+  const { timestamps, closes, currentPrice } = priceData;
+  if (!timestamps.length || !closes.length) {
+    return {
+      id, ticker, displayName, market,
+      currentPrice: 0,
+      drawdowns: {},
+      compositeScore: 0,
+      dataError: 'No price data',
+      hasLimitedHistory: false,
+    };
+  }
+
+  const drawdowns: Partial<Record<Period, number>> = {};
+  for (const period of PERIODS) {
+    const d = drawdownForPeriod(timestamps, closes, currentPrice, period);
+    if (d !== undefined) drawdowns[period] = d;
+  }
+
+  // hasLimitedHistory: true if 1Y data is shorter than expected
+  const oneYearCutoff = Math.floor(Date.now() / 1000) - PERIOD_CALENDAR_DAYS['1Y'] * 24 * 60 * 60;
+  const hasLimitedHistory = !timestamps.some((t) => t < oneYearCutoff);
+
+  return {
+    id, ticker, displayName, market,
+    currentPrice,
+    drawdowns,
+    compositeScore: calculateCompositeScore(drawdowns),
+    hasLimitedHistory,
+  };
 }
